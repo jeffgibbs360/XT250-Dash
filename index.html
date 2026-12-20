@@ -624,15 +624,15 @@
   }
   const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter',
                     'https://overpass.private.coffee/api/interpreter'];
-  async function overpassChunk(bb, tries) {
+  async function overpassChunk(bb, tries, startEp) {
     const q = `[out:json][timeout:90];(` +
       `way["highway"~"^(track|path|bridleway|footway|cycleway)$"]${bb};` +
       `way["highway"~"^(unclassified|service|residential|tertiary)$"]["surface"~"unpaved|dirt|sand|gravel|ground|compacted|earth|grass|mud|fine_gravel"]${bb};` +
       `);out tags geom;`;
     let lastErr = null;
     for (let i = 0; i < tries; i++) {
-      const ep = OVERPASS[i % OVERPASS.length];
-      const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 100000);
+      const ep = OVERPASS[(startEp + i) % OVERPASS.length];
+      const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 35000);
       try {
         const res = await fetch(ep, { method:'POST', body:'data=' + encodeURIComponent(q),
           headers:{ 'Content-Type':'application/x-www-form-urlencoded' }, signal: ctl.signal });
@@ -643,34 +643,58 @@
         return j.elements || [];
       } catch (e) {
         lastErr = e.name === 'AbortError' ? new Error('timed out') : e;
-        await new Promise(r => setTimeout(r, 1500 * (i + 1)));
+        await new Promise(r => setTimeout(r, 800));
       } finally { clearTimeout(to); }
     }
     throw lastErr || new Error('trail server not answering');
   }
-  // Big areas are split into small squares so each request is quick.
-  async function fetchTrails(bbox, onProgress) {
+  // Big areas are split into small squares, fetched 3 at a time (one per server). Every finished square is
+  // saved right away, so stopping and tapping ↻ later picks up where it left off.
+  async function fetchTrails(area, onProgress) {
+    const bbox = area.bbox, key = trailsUrl(area.id);
     const step = 0.12, cols = Math.max(1, Math.ceil((bbox[2] - bbox[0]) / step)), rows = Math.max(1, Math.ceil((bbox[3] - bbox[1]) / step));
     const dw = (bbox[2] - bbox[0]) / cols, dh = (bbox[3] - bbox[1]) / rows;
-    const seen = new Set(), feats = [];
-    let failed = 0, n = 0;
-    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
-      const w = bbox[0] + c * dw, s2 = bbox[1] + r * dh;
-      const bb = `(${s2.toFixed(5)},${w.toFixed(5)},${(s2 + dh).toFixed(5)},${(w + dw).toFixed(5)})`;
-      if (onProgress) onProgress(++n, rows * cols);
-      let els;
-      try { els = await overpassChunk(bb, 4); } catch (e) { failed++; continue; }
-      els.forEach(el => {
-        if (el.type !== 'way' || !el.geometry || el.geometry.length < 2 || seen.has(el.id)) return;
-        seen.add(el.id);
-        const t = el.tags || {};
-        feats.push({ type:'Feature', geometry:{ type:'LineString', coordinates: el.geometry.map(p => [+p.lon.toFixed(5), +p.lat.toFixed(5)]) },
-          properties:{ c: trailClass(t), h: t.highway, n: t.name || t.ref || '', s: t.surface || '', tt: t.tracktype || '',
-                       m: t.motorcycle || t.motor_vehicle || t.vehicle || '', a: t.access || '' } });
-      });
-    }
-    if (failed === rows * cols) throw new Error('trail server not answering');
-    return { feats, failed, total: rows * cols };
+    const c = await caches.open(DATA_CACHE);
+    let prev = null;
+    try { const r = await c.match(key); if (r) prev = await r.json(); } catch (e) {}
+    const done = new Set((prev && prev.done) || []);
+    const feats = (prev && prev.features) || [];
+    const seen = new Set(feats.map(f => f.id).filter(Boolean));
+    const squares = [];
+    for (let r = 0; r < rows; r++) for (let cc = 0; cc < cols; cc++) squares.push([r, cc]);
+    const todo = squares.filter(([r, cc]) => !done.has(r + '_' + cc));
+    let failed = 0, finished = squares.length - todo.length, next = 0, saving = Promise.resolve();
+    if (onProgress) onProgress(finished, squares.length);
+    const persist = () => { saving = saving.then(() => c.put(key, new Response(JSON.stringify({ type:'FeatureCollection', features: feats, done: [...done] }),
+      { headers:{ 'Content-Type':'application/json' } }))).catch(() => {}); return saving; };
+    const worker = async (lane) => {
+      while (next < todo.length && !(dl && dl.cancel)) {
+        const [r, cc] = todo[next++];
+        const w = bbox[0] + cc * dw, s2 = bbox[1] + r * dh;
+        const bb = `(${s2.toFixed(5)},${w.toFixed(5)},${(s2 + dh).toFixed(5)},${(w + dw).toFixed(5)})`;
+        let els;
+        try { els = await overpassChunk(bb, 3, lane); } catch (e) { failed++; continue; }
+        els.forEach(el => {
+          if (el.type !== 'way' || !el.geometry || el.geometry.length < 2 || seen.has(el.id)) return;
+          seen.add(el.id);
+          const t = el.tags || {};
+          feats.push({ type:'Feature', id: el.id, geometry:{ type:'LineString', coordinates: el.geometry.map(p => [+p.lon.toFixed(5), +p.lat.toFixed(5)]) },
+            properties:{ c: trailClass(t), h: t.highway, n: t.name || t.ref || '', s: t.surface || '', tt: t.tracktype || '',
+                         m: t.motorcycle || t.motor_vehicle || t.vehicle || '', a: t.access || '' } });
+        });
+        done.add(r + '_' + cc); finished++;
+        trailsByArea[area.id] = feats; rebuildTrails();       // lines appear on the map as they arrive
+        persist();
+        if (onProgress) onProgress(finished, squares.length);
+      }
+    };
+    // STOP shouldn't have to wait for a stuck server to give up
+    const stopped = new Promise(res => { if (dl) dl.onCancel = res; });
+    await Promise.race([Promise.all(OVERPASS.map((_, lane) => worker(lane))), stopped]);
+    await saving;
+    const missing = squares.length - done.size;
+    if (!feats.length && missing) throw new Error('trail server not answering');
+    return { feats, failed: missing, total: squares.length };
   }
 
   // tap on a saved trail line -> info card (works offline)
@@ -748,12 +772,9 @@
     // 1) dirt roads & trails
     let trailCount = 0, trailErr = null;
     try {
-      const got = await fetchTrails(area.bbox, (i, n) => { dl.msg = `Saving trail data (${i} of ${n})…`; dlUI(); });
+      const got = await fetchTrails(area, (i, n) => { dl.msg = `Saving trail data (${i} of ${n} done)…`; dlUI(); });
       const feats = got.feats;
-      if (got.failed) trailErr = `${got.failed} of ${got.total} trail sections missed`;
-      if (!feats.length) throw new Error('no trails came back');
-      const c = await caches.open(DATA_CACHE);
-      await c.put(trailsUrl(area.id), new Response(JSON.stringify({ type:'FeatureCollection', features: feats }), { headers:{ 'Content-Type':'application/json' } }));
+      if (got.failed) trailErr = `${got.failed} of ${got.total} trail sections still missing`;
       trailsByArea[area.id] = feats; trailCount = feats.length; rebuildTrails();
       if (!osmOn) setOsm(true);
     } catch (e) { trailErr = 'trail data failed: ' + (e.name === 'AbortError' ? 'timed out' : e.message); trailCount = (trailsByArea[area.id] || []).length; }
@@ -1637,7 +1658,7 @@
   $('osmToggle').addEventListener('change', e => setOsm(e.target.checked));
   $('dlBlackwater').addEventListener('click', () => saveArea(PRESETS.blackwater));
   $('dlView').addEventListener('click', () => { const a = viewArea(); if (a) saveArea(a); });
-  $('dlCancel').addEventListener('click', () => { if (dl) { dl.cancel = true; dl.msg = 'Stopping…'; dlUI(); } });
+  $('dlCancel').addEventListener('click', () => { if (dl) { dl.cancel = true; dl.msg = 'Stopping…'; dlUI(); if (dl.onCancel) dl.onCancel(); } });
   $('tcClose').addEventListener('click', closeTrailCard);
   $('tcGo').addEventListener('click', () => { if (tcDest) { const d = tcDest; closeTrailCard(); pickDest(d); } });
   $('recenterBtn').addEventListener('click', () => {
