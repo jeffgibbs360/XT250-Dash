@@ -84,6 +84,11 @@
   .mapStats .u { color:#bbb; font-size:15px; }
   .mapBtn { right:10px; border:0; padding:12px 16px; font-family:inherit; font-size:16px; font-weight:800; }
   #layerBtn { top:10px; }
+  .dlStatus { display:flex; flex-direction:column; gap:8px; }
+  .dlBarWrap { height:10px; border-radius:5px; background:var(--tile); overflow:hidden; }
+  #dlBar { height:100%; width:0; background:#2ecc40; transition:width .3s; }
+  .areaRow { display:flex; align-items:center; gap:10px; background:var(--tile); border-radius:14px; padding:12px 14px; }
+  .areaRow .tcX { background:rgba(127,127,127,.25); color:var(--fg); }
   .lbl2 { font-size:12px; font-weight:800; letter-spacing:1.5px; color:var(--dim); margin-top:4px; }
   .toggle { display:flex; align-items:center; gap:12px; background:var(--tile); border-radius:14px; padding:14px; }
   .toggle > div { flex:1; }
@@ -261,6 +266,20 @@
     <label class="toggle"><div><div class="tName">Legal trails &amp; forest roads</div>
       <div class="tDesc">Official Forest Service map (MVUM). Zoom in to see them, tap a line for details.</div></div>
       <input type="checkbox" id="mvumToggle"><span class="sw"></span></label>
+    <label class="toggle"><div><div class="tName">Dirt roads &amp; trails</div>
+      <div class="tDesc"><span style="color:#ff5a1f">━ motorcycle trail</span> · <span style="color:#e0b070">━ dirt road</span> ·
+        <span style="color:#aaa">┅ no motors</span> · <span style="color:#e74c3c">┅ closed</span>. Shows in areas you save below. Tap a line for details.</div></div>
+      <input type="checkbox" id="osmToggle"><span class="sw"></span></label>
+    <div class="lbl2">OFFLINE MAPS</div>
+    <div class="tDesc">Saves Topo + Satellite maps and trail data to this phone so they work with no signal. Use Wi-Fi.</div>
+    <button class="big go" id="dlBlackwater" type="button">SAVE BLACKWATER FOREST</button>
+    <button class="big" id="dlView" type="button">SAVE WHAT'S ON SCREEN (MORE DETAIL)</button>
+    <div class="dlStatus hidden" id="dlStatus">
+      <div class="dlBarWrap"><div id="dlBar"></div></div>
+      <div class="tDesc" id="dlText"></div>
+      <button class="big" id="dlCancel" type="button">STOP</button>
+    </div>
+    <div id="areaList"></div>
   </div>
 </div>
 
@@ -314,10 +333,16 @@
   const LAYERS = [
     { name:'STREET', tiles:['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], maxzoom:19, dark:true,
       attr:'&copy; OpenStreetMap contributors' },
-    { name:'TOPO', tiles:['a','b','c'].map(sub => 'https://' + sub + '.tile.opentopomap.org/{z}/{x}/{y}.png'), maxzoom:17, dark:false,
-      attr:'&copy; OpenStreetMap contributors, SRTM | &copy; OpenTopoMap (CC-BY-SA)' },
-    { name:'SAT', tiles:['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], maxzoom:19, dark:false,
-      attr:'Tiles &copy; Esri, Maxar, Earthstar Geographics' },
+    // TOPO and SAT come from USGS (public domain), so they can be saved for offline use.
+    // "alt" is a backup used only if USGS can't be reached at all (those tiles are not saved offline).
+    { name:'TOPO', tiles:['https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}'], maxzoom:16, dark:false,
+      attr:'USGS The National Map', offline:true,
+      alt:{ tiles:['a','b','c'].map(sub => 'https://' + sub + '.tile.opentopomap.org/{z}/{x}/{y}.png'), maxzoom:17,
+            attr:'&copy; OpenStreetMap contributors, SRTM | &copy; OpenTopoMap (CC-BY-SA)' } },
+    { name:'SAT', tiles:['https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}'], maxzoom:16, dark:false,
+      attr:'USGS The National Map: Orthoimagery', offline:true,
+      alt:{ tiles:['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], maxzoom:19,
+            attr:'Tiles &copy; Esri, Maxar, Earthstar Geographics' } },
   ];
   let mapLibFailed = false, mapReady = false;
   let map = null, me = null, meAdded = false, follow = true, lastPos = null, camBearing = 0;
@@ -337,15 +362,29 @@
     const p = tilePaint(layerIdx);
     Object.keys(p).forEach(k => map.setPaintProperty('tiles', k, p[k]));
   }
+  let tileOk = 0, tileErr = 0, curTileMaxz = null;
+  // Highest zoom to ask for: inside a saved area (or with no signal) don't ask for detail that isn't saved,
+  // so the map stretches the saved tiles instead of going blank.
+  function effMaxz(i) {
+    const Ld = LAYERS[i];
+    if (Ld.useAlt) return Ld.alt.maxzoom;
+    if (!Ld.offline || !mapReady) return Ld.maxzoom;
+    const c = map.getCenter(), a = savedAreas().find(a => c.lng >= a.bbox[0] && c.lng <= a.bbox[2] && c.lat >= a.bbox[1] && c.lat <= a.bbox[3]);
+    if (a) return Math.min(Ld.maxzoom, a.maxz);
+    return navigator.onLine === false ? 15 : Ld.maxzoom;
+  }
   function setLayer(i) {
     layerIdx = i; store.set(LAYER_KEY, String(i));
     renderStyleRow();
     if (!mapReady) return;
     if (map.getLayer('tiles')) map.removeLayer('tiles');
     if (map.getSource('tiles')) map.removeSource('tiles');
-    map.addSource('tiles', { type:'raster', tiles: LAYERS[i].tiles, tileSize:256, maxzoom: LAYERS[i].maxzoom, attribution: LAYERS[i].attr });
+    const Ld = LAYERS[i], src = Ld.useAlt ? Ld.alt : Ld;
+    curTileMaxz = effMaxz(i); tileOk = 0; tileErr = 0;
+    map.addSource('tiles', { type:'raster', tiles: src.tiles, tileSize:256, maxzoom: curTileMaxz, attribution: src.attr });
     map.addLayer({ id:'tiles', type:'raster', source:'tiles', paint: tilePaint(i) }, map.getLayer('mvum') ? 'mvum' : 'route');
   }
+  function checkTileZoom() { if (mapReady && effMaxz(layerIdx) !== curTileMaxz) setLayer(layerIdx); }
   function setTrack() {
     if (!mapReady) return;
     map.getSource('track').setData({ type:'Feature', properties:{}, geometry:{ type:'MultiLineString',
@@ -380,18 +419,43 @@
       map.addSource('mvum', { type:'raster', tileSize:256, minzoom:10, attribution:'USDA Forest Service MVUM',
         tiles:[MVUM + '/export?bbox={bbox-epsg-3857}&bboxSR=3857&imageSR=3857&size=512,512&dpi=192&format=png32&transparent=true&layers=show:1,2&f=image'] });
       map.addLayer({ id:'mvum', type:'raster', source:'mvum', minzoom:10.5, layout:{ visibility: mvumOn ? 'visible' : 'none' } });
+      // saved dirt roads & trails (OpenStreetMap data), colour-coded by whether motorcycles are allowed
+      map.addSource('osm', { type:'geojson', data: trailsFC, attribution:'Trails &copy; OpenStreetMap contributors' });
+      const vis = { visibility: osmOn ? 'visible' : 'none' };
+      const cls = c => ['==', ['get', 'c'], c];
+      map.addLayer({ id:'osm-nomotor', type:'line', source:'osm', minzoom:11, filter: cls('nomotor'), layout: { ...round, ...vis },
+        paint:{ 'line-color':'#d0d0d0', 'line-width':1.6, 'line-dasharray':[1, 2], 'line-opacity':.9 } });
+      map.addLayer({ id:'osm-closed', type:'line', source:'osm', minzoom:11, filter: cls('closed'), layout: { ...round, ...vis },
+        paint:{ 'line-color':'#e74c3c', 'line-width':2, 'line-dasharray':[2, 2] } });
+      map.addLayer({ id:'osm-halo', type:'line', source:'osm', minzoom:10, filter: ['in', ['get', 'c'], ['literal', ['dirt', 'moto']]], layout: { ...round, ...vis },
+        paint:{ 'line-color':'#000', 'line-width':6, 'line-opacity':.35 } });
+      map.addLayer({ id:'osm-dirt', type:'line', source:'osm', minzoom:10, filter: cls('dirt'), layout: { ...round, ...vis },
+        paint:{ 'line-color':'#e0b070', 'line-width':3 } });
+      map.addLayer({ id:'osm-moto', type:'line', source:'osm', minzoom:10, filter: cls('moto'), layout: { ...round, ...vis },
+        paint:{ 'line-color':'#ff5a1f', 'line-width':3.5 } });
       map.addLayer({ id:'trailhl', type:'line', source:'trailhl', layout: round, paint:{ 'line-color':'#00e5ff', 'line-width':9, 'line-opacity':.55 } });
       map.addLayer({ id:'route', type:'line', source:'route', layout: round, paint:{ 'line-color':'#1e90ff', 'line-width':9, 'line-opacity':.85 } });
       map.addLayer({ id:'direct', type:'line', source:'direct', layout: round, paint:{ 'line-color':'#e0245e', 'line-width':4, 'line-dasharray':[2, 2] } });
       map.addLayer({ id:'track', type:'line', source:'track', layout: round, paint:{ 'line-color':'#ffb000', 'line-width':5, 'line-opacity':.95 } });
       map.addLayer({ id:'dest', type:'circle', source:'dest', paint:{ 'circle-radius':10, 'circle-color':'#e0245e', 'circle-stroke-color':'#fff', 'circle-stroke-width':3 } });
       mapReady = true;
+      if (navigator.onLine === false && !LAYERS[layerIdx].offline) layerIdx = OFFLINE_STYLES[OFFLINE_STYLES.length - 1];
       setLayer(layerIdx);
       setTrack();
       drawNav();
       updateMap(true);
     });
-    map.on('click', e => trailTap(e.lngLat));
+    map.on('click', e => { if (!osmTap(e)) trailTap(e.lngLat); });
+    map.on('moveend', () => checkTileZoom());
+    // If USGS can't be reached at all (no tile has ever loaded), switch that style to its backup.
+    map.on('data', e => { if (e.sourceId === 'tiles' && e.tile) tileOk++; });
+    map.on('error', e => {
+      if (e.sourceId !== 'tiles') return;
+      const Ld = LAYERS[layerIdx];
+      if (++tileErr >= 6 && tileOk === 0 && Ld.alt && !Ld.useAlt && navigator.onLine !== false) {
+        Ld.useAlt = true; setLayer(layerIdx); showHint('USGS map not loading. Using backup map (not saved offline)');
+      }
+    });
     // user moving the map stops auto-follow (programmatic camera moves have no originalEvent)
     map.on('dragstart', manualMove);
     map.on('rotatestart', e => { if (e.originalEvent) manualMove(); });
@@ -517,6 +581,225 @@
   function closeTrailCard() {
     $('trailCard').classList.add('hidden');
     if (mapReady) map.getSource('trailhl').setData(EMPTY_FC);
+  }
+
+  // ---------- saved dirt roads & trails (OpenStreetMap via Overpass) ----------
+  const OSM_KEY = 'xt250dash.osm', AREAS_KEY = 'xt250dash.areas.v1';
+  const TILE_CACHE = 'xt250-tiles-v1', DATA_CACHE = 'xt250-data-v1';
+  let osmOn = store.get(OSM_KEY) !== '0';
+  let trailsFC = { type:'FeatureCollection', features:[] };
+  const trailsByArea = {};
+  function savedAreas() { try { return JSON.parse(store.get(AREAS_KEY) || '[]'); } catch (e) { return []; } }
+  function setSavedAreas(a) { store.set(AREAS_KEY, JSON.stringify(a)); }
+  const trailsUrl = id => new URL('offline/trails-' + id + '.json', location.href).href;
+
+  function rebuildTrails() {
+    trailsFC = { type:'FeatureCollection', features: [].concat(...Object.values(trailsByArea)) };
+    if (mapReady && map.getSource('osm')) map.getSource('osm').setData(trailsFC);
+  }
+  async function loadSavedTrails() {
+    if (!('caches' in window)) return;
+    try {
+      const c = await caches.open(DATA_CACHE);
+      for (const a of savedAreas()) {
+        const r = await c.match(trailsUrl(a.id));
+        if (r) trailsByArea[a.id] = (await r.json()).features || [];
+      }
+      rebuildTrails();
+    } catch (e) {}
+  }
+  function setOsm(on) {
+    osmOn = on; store.set(OSM_KEY, on ? '1' : '0'); $('osmToggle').checked = on;
+    if (mapReady) ['osm-nomotor', 'osm-closed', 'osm-halo', 'osm-dirt', 'osm-moto'].forEach(id => map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none'));
+    if (!on) closeTrailCard();
+  }
+
+  const MOTO_YES = /^(yes|designated|permissive|destination)$/i, MOTO_NO = /^(no|private|forestry|agricultural|delivery|discouraged)$/i;
+  function trailClass(t) {
+    const h = t.highway, mv = t.motorcycle || t.motor_vehicle || t.vehicle || '', acc = t.access || '';
+    if (/^(path|footway|bridleway|cycleway)$/.test(h)) return MOTO_YES.test(mv) ? 'moto' : 'nomotor';
+    if (MOTO_NO.test(mv) || (MOTO_NO.test(acc) && !MOTO_YES.test(mv))) return 'closed';
+    if (/designated/i.test(t.motorcycle || '')) return 'moto';
+    return 'dirt';
+  }
+  async function fetchTrails(bbox) {
+    const [w, s, e, n] = bbox.map(v => v.toFixed(5)), bb = `(${s},${w},${n},${e})`;
+    const q = `[out:json][timeout:120];(` +
+      `way["highway"~"^(track|path|bridleway|footway|cycleway)$"]${bb};` +
+      `way["highway"~"^(unclassified|service|residential|tertiary)$"]["surface"~"unpaved|dirt|sand|gravel|ground|compacted|earth|grass|mud|fine_gravel"]${bb};` +
+      `);out tags geom;`;
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 150000);
+    try {
+      const res = await fetch('https://overpass-api.de/api/interpreter', { method:'POST', body:'data=' + encodeURIComponent(q),
+        headers:{ 'Content-Type':'application/x-www-form-urlencoded' }, signal: ctl.signal });
+      if (!res.ok) throw new Error('trail data HTTP ' + res.status);
+      const j = await res.json();
+      return (j.elements || []).filter(el => el.type === 'way' && el.geometry && el.geometry.length > 1).map(el => {
+        const t = el.tags || {};
+        return { type:'Feature', geometry:{ type:'LineString', coordinates: el.geometry.map(p => [+p.lon.toFixed(5), +p.lat.toFixed(5)]) },
+          properties:{ c: trailClass(t), h: t.highway, n: t.name || t.ref || '', s: t.surface || '', tt: t.tracktype || '',
+                       m: t.motorcycle || t.motor_vehicle || t.vehicle || '', a: t.access || '' } };
+      });
+    } finally { clearTimeout(to); }
+  }
+
+  // tap on a saved trail line -> info card (works offline)
+  function osmTap(e) {
+    if (!osmOn || !mapReady || !trailsFC.features.length) return false;
+    const p = e.point, pad = 14;
+    let hits = [];
+    try { hits = map.queryRenderedFeatures([[p.x - pad, p.y - pad], [p.x + pad, p.y + pad]], { layers:['osm-moto', 'osm-dirt', 'osm-closed', 'osm-nomotor'] }); }
+    catch (err) { return false; }
+    if (!hits.length) return false;
+    const rank = { moto:0, dirt:1, closed:2, nomotor:3 };
+    hits.sort((a, b) => rank[a.properties.c] - rank[b.properties.c]);
+    showOsmCard(hits[0], e.lngLat);
+    return true;
+  }
+  function showOsmCard(f, ll) {
+    const p = f.properties || {};
+    const kind = { track:'Dirt road / two-track', path:'Single-track path', footway:'Footpath', bridleway:'Horse trail',
+                   cycleway:'Bike path', unclassified:'Unpaved road', service:'Unpaved service road', residential:'Unpaved road', tertiary:'Unpaved road' }[p.h] || 'Trail';
+    const name = p.n || kind;
+    $('tcName').textContent = name;
+    $('tcSub').textContent = [p.n ? kind : '', p.s ? 'Surface: ' + p.s.replace(/_/g, ' ') : '', p.tt ? 'Grade ' + p.tt.replace('grade', '') : '']
+      .filter(Boolean).join(' · ') || 'From OpenStreetMap';
+    $('tcMoto').textContent = {
+      moto: '✅ Marked open to motorcycles',
+      dirt: '🟤 Dirt road: street-legal vehicles',
+      closed: '⛔ Closed to motor vehicles',
+      nomotor: '⛔ Not a motorcycle trail' }[p.c] || '';
+    $('tcDetail').textContent = {
+      moto: 'Tagged for motorcycles in OpenStreetMap. In Blackwater, single-track riding is only legal inside Clear Creek OHV area (permit at the gate).',
+      dirt: 'Dirt forest roads are for street-legal, plated bikes. Watch for gates and posted closures.',
+      closed: (p.m || p.a) ? `Tagged "${p.m || p.a}" for vehicles.` : 'Tagged closed to vehicles.',
+      nomotor: 'Hiking, horse or bike trail. Riding motorcycles on it is not allowed.' }[p.c] +
+      ' · Map data can be out of date; posted signs rule.';
+    tcDest = { lat: ll.lat, lng: ll.lng, name };
+    map.getSource('trailhl').setData(f.geometry ? { type:'Feature', properties:{}, geometry: f.geometry } : EMPTY_FC);
+    $('trailCard').classList.remove('hidden');
+  }
+
+  // ---------- offline areas ----------
+  const PRESETS = { blackwater: { id:'blackwater', name:'Blackwater River State Forest', bbox:[-87.12, 30.66, -86.50, 31.00], maxz:15 } };
+  const OFFLINE_STYLES = LAYERS.map((L2, i) => L2.offline ? i : -1).filter(i => i >= 0);
+  const lon2x = (lon, z) => Math.floor((lon + 180) / 360 * Math.pow(2, z));
+  const lat2y = (lat, z) => { const r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z)); };
+  function tilesFor(bbox, zmin, zmax) {
+    const out = [];
+    for (let z = zmin; z <= zmax; z++) {
+      const x0 = lon2x(bbox[0], z), x1 = lon2x(bbox[2], z), y0 = lat2y(bbox[3], z), y1 = lat2y(bbox[1], z);
+      for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) out.push([z, x, y]);
+    }
+    return out;
+  }
+  const tileUrl = (i, t) => LAYERS[i].tiles[0].replace('{z}', t[0]).replace('{x}', t[1]).replace('{y}', t[2]);
+  function areaUrls(a) { const ts = tilesFor(a.bbox, 10, a.maxz); return [].concat(...OFFLINE_STYLES.map(i => ts.map(t => tileUrl(i, t)))); }
+  const estMB = a => Math.round(tilesFor(a.bbox, 10, a.maxz).length * 0.034);   // ~12 KB topo + ~22 KB satellite per tile spot
+  const fmtMB = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB';
+
+  let dl = null;
+  function dlUI() {
+    const box = $('dlStatus');
+    if (!dl) { box.classList.add('hidden'); renderAreas(); return; }
+    box.classList.remove('hidden');
+    const pct = dl.total ? Math.floor(dl.done / dl.total * 100) : 0;
+    $('dlBar').style.width = pct + '%';
+    $('dlText').textContent = dl.msg || `${dl.name}: ${pct}% · ${fmtMB(dl.bytes)} saved${dl.fail ? ` · ${dl.fail} missed` : ''}`;
+  }
+  async function saveArea(area) {
+    if (!('caches' in window)) { showHint('This browser can’t save maps'); return; }
+    if (dl) { showHint('Already saving a map'); return; }
+    if (navigator.onLine === false) { showHint('Need a signal (Wi-Fi is best) to save maps'); return; }
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+    const urls = areaUrls(area);
+    dl = { name: area.name, total: urls.length + 1, done: 0, bytes: 0, fail: 0, cancel: false, msg: 'Saving trail data…' };
+    dlUI();
+    // 1) dirt roads & trails
+    let trailCount = 0, trailErr = null;
+    try {
+      const feats = await fetchTrails(area.bbox);
+      const c = await caches.open(DATA_CACHE);
+      await c.put(trailsUrl(area.id), new Response(JSON.stringify({ type:'FeatureCollection', features: feats }), { headers:{ 'Content-Type':'application/json' } }));
+      trailsByArea[area.id] = feats; trailCount = feats.length; rebuildTrails();
+      if (!osmOn) setOsm(true);
+    } catch (e) { trailErr = e.name === 'AbortError' ? 'timed out' : e.message; }
+    dl.done++; dl.msg = null; dlUI();
+    // 2) map tiles, 6 at a time, skipping ones already saved
+    const cache = await caches.open(TILE_CACHE);
+    let next = 0, stopReason = null;
+    const worker = async () => {
+      while (!dl.cancel && !stopReason && next < urls.length) {
+        const u = urls[next++];
+        try {
+          if (!(await cache.match(u))) {
+            const res = await fetch(u, { mode:'cors' });
+            if (res.ok) {
+              const blob = await res.blob();
+              await cache.put(u, new Response(blob, { headers:{ 'Content-Type': res.headers.get('Content-Type') || 'image/jpeg' } }));
+              dl.bytes += blob.size;
+            } else dl.fail++;
+          }
+        } catch (e) {
+          dl.fail++;
+          if (e && e.name === 'QuotaExceededError') stopReason = 'Phone storage is full';
+        }
+        dl.done++;
+        if (dl.done === 40 && dl.fail >= 38) stopReason = 'The USGS map server isn’t answering';
+        if (dl.done % 15 === 0) dlUI();
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    const cancelled = dl.cancel, saved = dl.done - 1 - dl.fail, bytes = dl.bytes;
+    const areas = savedAreas().filter(a => a.id !== area.id);
+    if (saved > 0 || trailCount > 0) {   // a stopped save is kept as "partial" so it can still be used or deleted
+      areas.push({ id: area.id, name: area.name.replace(/ \(partial\)$/, '') + (cancelled || stopReason ? ' (partial)' : ''), bbox: area.bbox, maxz: area.maxz, at: Date.now(),
+                   bytes: bytes + ((savedAreas().find(a => a.id === area.id) || {}).bytes || 0), trails: trailCount, tiles: urls.length, missed: dl.fail });
+      setSavedAreas(areas);
+    }
+    dl = null; dlUI(); checkTileZoom();
+    if (cancelled) showHint('Stopped. Anything already saved stays saved');
+    else if (stopReason) showHint(stopReason + '. Trails ' + (trailErr ? 'not saved' : 'saved'));
+    else showHint(`Saved ${area.name}` + (trailErr ? ' (trail data failed: tap save again)' : ` · ${trailCount} trails & roads`));
+  }
+  async function deleteArea(id) {
+    const a = savedAreas().find(x => x.id === id);
+    if (!a) return;
+    try {
+      const keep = new Set([].concat(...savedAreas().filter(x => x.id !== id).map(areaUrls)));
+      const c = await caches.open(TILE_CACHE);
+      await Promise.all(areaUrls(a).filter(u => !keep.has(u)).map(u => c.delete(u)));
+      await (await caches.open(DATA_CACHE)).delete(trailsUrl(id));
+    } catch (e) {}
+    delete trailsByArea[id]; rebuildTrails();
+    setSavedAreas(savedAreas().filter(x => x.id !== id));
+    renderAreas(); checkTileZoom(); showHint('Deleted ' + a.name);
+  }
+  function viewArea() {
+    if (!mapReady) { showHint('Open the map first'); return null; }
+    const b = map.getBounds(), bbox = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+    let maxz = 16;
+    while (maxz > 11 && tilesFor(bbox, 10, maxz).length > 3000) maxz--;
+    if (tilesFor(bbox, 10, maxz).length > 3000) { showHint('Area too big: zoom in a bit'); return null; }
+    const c = map.getCenter();
+    return { id: 'v' + Date.now().toString(36), name: `Area near ${c.lat.toFixed(3)}, ${c.lng.toFixed(3)}`, bbox, maxz };
+  }
+  function renderAreas() {
+    const box = $('areaList'); if (!box) return;
+    box.innerHTML = '';
+    const bw = savedAreas().find(a => a.id === 'blackwater');
+    $('dlBlackwater').textContent = bw ? 'UPDATE BLACKWATER FOREST' : `SAVE BLACKWATER FOREST (~${estMB(PRESETS.blackwater)} MB)`;
+    savedAreas().forEach(a => {
+      const row = document.createElement('div'); row.className = 'areaRow';
+      const info = document.createElement('div'); info.style.flex = '1';
+      info.innerHTML = '<div class="tName"></div><div class="tDesc"></div>';
+      info.querySelector('.tName').textContent = a.name;
+      info.querySelector('.tDesc').textContent = `${fmtMB(a.bytes || 0)} maps · ${a.trails || 0} trails & roads · detail to zoom ${a.maxz}` +
+        ` · saved ${new Date(a.at).toLocaleDateString()}`;
+      const del = document.createElement('button'); del.className = 'tcX'; del.textContent = '🗑'; del.type = 'button';
+      del.addEventListener('click', () => deleteArea(a.id));
+      row.appendChild(info); row.appendChild(del); box.appendChild(row);
+    });
   }
 
   function renderStyleRow() {
@@ -1311,10 +1594,14 @@
   document.addEventListener('gesturestart', e => e.preventDefault());
 
   $('viewBtn').addEventListener('click', () => setView(!document.body.classList.contains('mapMode')));
-  $('layerBtn').addEventListener('click', () => { renderStyleRow(); $('mvumToggle').checked = mvumOn; $('layerSheet').classList.remove('hidden'); });
+  $('layerBtn').addEventListener('click', () => { renderStyleRow(); renderAreas(); dlUI(); $('mvumToggle').checked = mvumOn; $('osmToggle').checked = osmOn; $('layerSheet').classList.remove('hidden'); });
   $('layerClose').addEventListener('click', () => $('layerSheet').classList.add('hidden'));
   $('layerSheet').addEventListener('click', e => { if (e.target === $('layerSheet')) $('layerSheet').classList.add('hidden'); });
   $('mvumToggle').addEventListener('change', e => setMvum(e.target.checked));
+  $('osmToggle').addEventListener('change', e => setOsm(e.target.checked));
+  $('dlBlackwater').addEventListener('click', () => saveArea(PRESETS.blackwater));
+  $('dlView').addEventListener('click', () => { const a = viewArea(); if (a) saveArea(a); });
+  $('dlCancel').addEventListener('click', () => { if (dl) { dl.cancel = true; dl.msg = 'Stopping…'; dlUI(); } });
   $('tcClose').addEventListener('click', closeTrailCard);
   $('tcGo').addEventListener('click', () => { if (tcDest) { const d = tcDest; closeTrailCard(); pickDest(d); } });
   $('recenterBtn').addEventListener('click', () => {
@@ -1322,7 +1609,17 @@
     updateMap(true);
   });
   window.addEventListener('resize', () => { if (map) setTimeout(() => { map.resize(); updateMap(true); }, 150); });
-  renderStyleRow(); $('mvumToggle').checked = mvumOn;
+  renderStyleRow(); $('mvumToggle').checked = mvumOn; $('osmToggle').checked = osmOn;
+  loadSavedTrails();
+  // keep the app itself on the phone so it opens with no signal
+  if ('serviceWorker' in navigator) { try { navigator.serviceWorker.register('sw.js').catch(() => {}); } catch (e) {} }
+  // no signal + street map (which can't be saved) -> switch to saved satellite
+  function offlineCheck() {
+    if (navigator.onLine === false && !LAYERS[layerIdx].offline) { setLayer(OFFLINE_STYLES[OFFLINE_STYLES.length - 1]); showHint('No signal: showing saved Satellite map'); }
+    checkTileZoom();
+  }
+  window.addEventListener('offline', offlineCheck);
+  window.addEventListener('online', () => checkTileZoom());
   // load the map library in the background so the dash still opens instantly with no signal
   (function loadMapLib() {
     const css = document.createElement('link');
